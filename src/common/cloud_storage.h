@@ -120,6 +120,13 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
 // <acct>/0/blobs/Playtime/<appId>.bin). False if absent/unavailable. Migration-only.
 bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     std::vector<uint8_t>& outData);
+// Enumerate the first-format per-app playtime blobs (<acct>/0/blobs/Playtime/*.bin)
+// of the given apps with a single folder listing, downloading only those present,
+// as appId -> content. False when listing is unavailable or failed. *outComplete is
+// true only when the listing is authoritative (an app absent from `out` has no
+// such blob). Migration-only.
+bool ListLegacyPlaytimeBlobs(uint32_t accountId, const std::vector<uint32_t>& appIds,
+    std::unordered_map<uint32_t, std::string>& out, bool* outComplete = nullptr);
 // Fetch the legacy per-app stats blobs (<accountId>/<appId>/stats.json) of the
 // given apps in a single provider search, as appId -> content; only those blobs
 // are downloaded. False when the provider has no server-side search or the

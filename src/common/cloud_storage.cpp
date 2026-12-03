@@ -849,10 +849,54 @@ bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     return g_provider->Download(path, outData) && !outData.empty();
 }
 
+// Enumerate every legacy playtime blob (<acct>/0/blobs/Playtime/*.bin) with a
+// single folder listing and download only the blobs present. Callers use this at
+// startup so the migration costs one listing instead of one probe per app.
+bool ListLegacyPlaytimeBlobs(uint32_t accountId, const std::vector<uint32_t>& appIds,
+                             std::unordered_map<uint32_t, std::string>& out,
+                             bool* outComplete) {
+    out.clear();
+    if (outComplete) *outComplete = false;
+    if (!g_provider || !g_provider->IsAuthenticated()) return false;
+    // Provider traffic is parked during a quota cooldown: report a transient
+    // failure instead of an empty listing (which would look authoritative).
+    if (QuotaCooldownActive()) return false;
+
+    std::unordered_set<uint32_t> wanted(appIds.begin(), appIds.end());
+    wanted.erase(0);
+
+    const std::string prefix = std::to_string(accountId) + "/" +
+        std::to_string(CloudIntercept::kAccountScopeAppId) + "/blobs/Playtime/";
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    if (!g_provider->ListChecked(prefix, files, &complete)) return false;
+    if (outComplete) *outComplete = complete;
+
+    size_t present = 0;
+    for (const auto& fi : files) {
+        // fi.path is "<acct>/0/blobs/Playtime/<appId>.bin".
+        size_t slash = fi.path.find_last_of('/');
+        if (slash == std::string::npos) continue;
+        std::string base = fi.path.substr(slash + 1);
+        if (base.size() <= 4 || base.compare(base.size() - 4, 4, ".bin") != 0) continue;
+        uint32_t appId = 0;
+        if (!ParseU32(base.substr(0, base.size() - 4), appId)) continue;
+        if (wanted.count(appId) == 0) continue;
+        ++present;
+        std::vector<uint8_t> data;
+        if (!g_provider->Download(fi.path, data) || data.empty()) continue;
+        out[appId].assign(reinterpret_cast<const char*>(data.data()), data.size());
+    }
+
+    LOG("[CloudStorage] Legacy playtime listing: %zu blob(s) found, %zu downloaded "
+        "(complete=%d) for account %u",
+        present, out.size(), (int)complete, accountId);
+    return true;
+}
+
 bool ListLegacyStatsBlobs(uint32_t accountId, const std::vector<uint32_t>& appIds,
                           std::unordered_map<uint32_t, std::string>& out,
-                          bool* outComplete) {
-    out.clear();
+                          bool* outComplete) {    out.clear();
     if (outComplete) *outComplete = false;
     if (!g_provider || !g_provider->IsAuthenticated()) return false;
     std::unordered_set<uint32_t> wanted(appIds.begin(), appIds.end());

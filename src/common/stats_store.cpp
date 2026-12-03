@@ -46,6 +46,8 @@ static CloudPullLegacyFn g_cloudPullLegacy;
 // Reads a single first-format playtime blob (Playtime/<appId>.bin) from the cloud.
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
 static CloudListLegacyFn g_cloudListLegacy;
+// One-shot listing for the legacy playtime migration (never one probe per app).
+static CloudListLegacyPlaytimeFn g_cloudListLegacyPlaytime;
 
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
@@ -114,6 +116,11 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
 void SetCloudLegacyLister(CloudListLegacyFn lister) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cloudListLegacy = std::move(lister);
+}
+
+void SetCloudLegacyPlaytimeLister(CloudListLegacyPlaytimeFn lister) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cloudListLegacyPlaytime = std::move(lister);
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
@@ -2040,9 +2047,9 @@ static void ApplyLegacyPlaytime(uint32_t appId, uint32_t mins,
 static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     std::error_code ec;
 
-    // Pass 1: global marker for local scan. Pass 2: per-app markers for cloud.
+    // Pass 1: global marker for local scan. Pass 2: one cloud listing, then a
+    // permanent done marker once the listing is authoritative.
     fs::path donePath = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_playtime_migrated_v2";
-    fs::path cloudMarkerDir = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_pt_cloud_v2";
     bool pass1Done = fs::exists(donePath, ec);
 
     // Pass 1: local .bin files (fast, no network). Only process the CURRENT
@@ -2084,53 +2091,52 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     if (!pass1Done)
         std::ofstream(donePath.string(), std::ios::trunc) << "1";
 
-    // Pass 2: cloud copies (the .bin may exist only in the cloud). Per-app guarded:
-    // skip apps already recovered, retry the rest. Max-merge prefers higher local/cloud.
-    CloudPullLegacyPlaytimeFn pullPt;
+    // Pass 2: cloud copies (a .bin may exist only in the cloud). Enumerate them
+    // with ONE folder listing and download only the blobs that actually exist.
+    // The previous per-app probe fired thousands of network requests on every
+    // launch (one per unlocked app, retried up to 8 times), which alone drained
+    // the Drive quota and starved the stats/publish push. Never fall back to
+    // per-app probing: a failed listing is deferred, not multiplied.
+    ec.clear();   // ec was threaded through pass-1 fs calls; only trust it fresh
+    fs::path cloudDonePath =
+        FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_playtime_cloud_v3";
+    if (fs::exists(cloudDonePath, ec)) return;
+
+    CloudListLegacyPlaytimeFn listPt;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        pullPt = g_cloudPullLegacyPlaytime;
+        listPt = g_cloudListLegacyPlaytime;
     }
-    if (!pullPt) return;
-    ec.clear();   // ec was threaded through pass-1 fs calls; only trust it fresh
-    fs::create_directories(cloudMarkerDir, ec);
-    if (ec) {
-        // Can't persist per-app counters -> a sync network pull would run every
-        // launch with no way to give up. Bail rather than spin.
-        LOG("[Stats] legacy pt cloud marker dir unavailable (%s); skipping cloud pass",
-            ec.message().c_str());
+    if (!listPt) return;   // platform has no listing support: nothing to migrate
+
+    std::unordered_map<uint32_t, std::string> found;
+    bool complete = false;
+    if (!listPt(appIds, found, complete)) {
+        // Transient failure (quota/cooldown/network). Leave markers untouched so
+        // the next launch retries, and do not touch the cloud at all.
+        LOG("[Stats] Legacy playtime cloud listing unavailable; deferring migration");
         return;
     }
-    // Marker contents: "done" once recovered/given up; a number = empty-pull attempts
-    // so far (retry next launch). After kMaxTries empties we stop -- the format is
-    // frozen, so a missing bin won't appear.
-    static const int kMaxTries = 8;
-    for (uint32_t appId : appIds) {
-        if (appId == 0) continue;
-        fs::path mk = cloudMarkerDir / std::to_string(appId);
-        int tries = 0;
-        {
-            std::ifstream mf(mk);
-            if (mf.good()) {
-                std::string s((std::istreambuf_iterator<char>(mf)),
-                              std::istreambuf_iterator<char>());
-                if (s == "done") continue;          // recovered or exhausted
-                try { tries = std::stoi(s); } catch (...) {}
-            }
-        }
-        std::string json = pullPt(appId);          // network, off-lock
-        if (json.empty()) {
-            if (++tries >= kMaxTries)
-                std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
-            else
-                std::ofstream(mk.string(), std::ios::trunc) << tries;   // retry later
-            continue;
-        }
+
+    size_t applied = 0;
+    for (auto& entry : found) {
+        uint32_t appId = entry.first;
+        if (appId == 0 || entry.second.empty()) continue;
         uint32_t mins, lastPlayed, twoWks;
-        if (ParseLegacyPlaytimeBin(json, mins, lastPlayed, twoWks))
-            ApplyLegacyPlaytime(appId, mins, lastPlayed, twoWks);
-        std::ofstream(mk.string(), std::ios::trunc) << "done";          // recovered
+        if (!ParseLegacyPlaytimeBin(entry.second, mins, lastPlayed, twoWks)) continue;
+        ApplyLegacyPlaytime(appId, mins, lastPlayed, twoWks);
+        ++applied;
         LOG("[Stats] Cloud legacy playtime recovered app %u (%u min)", appId, mins);
+    }
+
+    // Freeze the format for good once the listing is authoritative: no per-app
+    // markers, no retries, nothing left to discover (the format is frozen).
+    if (complete) {
+        std::ofstream(cloudDonePath.string(), std::ios::trunc) << "1";
+        LOG("[Stats] Legacy playtime cloud migration complete: %zu blob(s) applied", applied);
+    } else {
+        LOG("[Stats] Legacy playtime cloud listing incomplete: %zu blob(s) applied, will retry",
+            applied);
     }
 }
 

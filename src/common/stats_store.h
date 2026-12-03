@@ -33,6 +33,15 @@ using CloudListLegacyFn = std::function<bool(const std::vector<uint32_t>& appIds
 // listing does not vouch for still go through pullLegacy, so a partial or failed
 // listing never skips anything.
 void SetCloudLegacyLister(CloudListLegacyFn lister);
+// Fetch the legacy first-format playtime blobs (Playtime/<appId>.bin) of the
+// given apps in one folder listing instead of one probe per app. Return false
+// when the listing failed (transient); `complete` is true only when the listing
+// is authoritative, i.e. a requested app absent from `out` has no such blob.
+using CloudListLegacyPlaytimeFn =
+    std::function<bool(const std::vector<uint32_t>& appIds,
+                       std::unordered_map<uint32_t, std::string>& out,
+                       bool& complete)>;
+void SetCloudLegacyPlaytimeLister(CloudListLegacyPlaytimeFn lister);
 
 // Merge strategies for stat values (mirrors Steam's resolution_method + type_int).
 enum class StatMerge : uint8_t {

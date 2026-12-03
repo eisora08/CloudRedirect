@@ -508,6 +508,17 @@ static void EnsureInitialized() {
                 if (accountId == 0) return false;
                 return CloudStorage::ListLegacyStatsBlobs(accountId, appIds, out, &complete);
             });
+        // Same idea for the ancient Playtime/<appId>.bin layout: one folder listing
+        // for the whole account instead of a network probe per unlocked app.
+        StatsStore::SetCloudLegacyPlaytimeLister(
+            [](const std::vector<uint32_t>& appIds,
+               std::unordered_map<uint32_t, std::string>& out, bool& complete) -> bool {
+                CloudStorage::InflightSyncScope guard;
+                if (!guard.entered) return false;
+                uint32_t accountId = CloudIntercept::GetAccountId();
+                if (accountId == 0) return false;
+                return CloudStorage::ListLegacyPlaytimeBlobs(accountId, appIds, out, &complete);
+            });
         // Track playtime/stats for namespace (lua) apps only -- real owned games
         // must never have their playtime recorded or synced.
         StatsHandlers::SetNamespacePredicate(
