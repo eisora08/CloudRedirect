@@ -1242,7 +1242,13 @@ void LogComparison(const ResolvedAddrs& r, uintptr_t base) {
     logEntry("PbMsgFinalize",          r.pbMsgFinalize,           0xD21D50);
     logEntry("PbMsgCleanup",           r.pbMsgCleanup,            0xD1C760);
     logEntry("YieldIfTimeSlice",       r.yieldIfTimeSlice,        0xCF2AC0);
-    logEntry("GetUserStatsVtable",     r.getUserStatsVtable,      0x1347988);
+    if (!r.getUserStatsVtable && r.getUserStatsVtableRttiAbsent) {
+        // Optional wrapper the build never instantiates; not a failure.
+        total++;
+        LOG("[Resolver]   %-30s ABSENT (optional, not in this build)", "GetUserStatsVtable");
+    } else {
+        logEntry("GetUserStatsVtable", r.getUserStatsVtable,       0x1347988);
+    }
     logEntry("GetUserStatsDesc",       r.getUserStatsDesc,        0x16F8830);
     logEntry("RespWrapperVtable",      r.respWrapperVtable,       0x1334340);
     logEntry("RespDescriptor",         r.respDescriptor,          0x16D5590);
