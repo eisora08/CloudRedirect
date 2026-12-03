@@ -420,21 +420,27 @@ static void EnsureInitialized() {
             },
             // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
             // another device) and upload once; skip if nothing changed.
-            [](const std::unordered_map<uint32_t, std::string>& all) {
+            [](const std::unordered_map<uint32_t, std::string>& all) -> bool {
                 // Detached worker: register with the in-flight drain so
                 // CloudStorage::Shutdown waits for the provider read below before
                 // tearing g_provider down (UAF guard).
                 CloudStorage::InflightSyncScope guard;
-                if (!guard.entered) return;
+                if (!guard.entered) return false;
 
                 uint32_t accountId = CloudIntercept::GetAccountId();
-                if (accountId == 0) return;
+                if (accountId == 0) return false;
 
+                // Distinguish a genuinely missing blob from a transient failure:
+                // merging onto an empty root would clobber other apps' stats.
                 Json::Value root = Json::Object();
                 std::vector<uint8_t> cur;
-                if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                        accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                        nullptr, cur) && !cur.empty()) {
+                auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur);
+                if (fetch == CloudStorage::MetadataFetch::Error) {
+                    LOG("[Stats] Account stats push deferred: merge base unavailable");
+                    return false;
+                }
+                if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
                     Json::Value parsed = Json::Parse(
                         std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
                     if (parsed.type == Json::Type::Object) root = std::move(parsed);
@@ -460,11 +466,12 @@ static void EnsureInitialized() {
                         changed = true;
                     }
                 }
-                if (!changed) return;
+                if (!changed) return true;
 
                 std::string merged = Json::Stringify(root);
                 CloudStorage::UploadCloudMetadataTextAsync(
                     accountId, CloudIntercept::kAccountScopeAppId, "stats.json", merged);
+                return true;
             },
             // pullLegacy: read one app's old per-app blob for migration into the account blob.
             [](uint32_t appId) -> std::string {

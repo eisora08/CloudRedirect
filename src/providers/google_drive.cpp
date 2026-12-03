@@ -314,7 +314,9 @@ std::string GoogleDriveProvider::GetRootFolder() {
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupRootFolder(&id) == LookupStatus::Exists) {
+    auto rootStatus = LookupRootFolder(&id);
+    if (rootStatus == LookupStatus::Error) return {};
+    if (rootStatus == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders["root"] = id;
@@ -344,7 +346,9 @@ std::string GoogleDriveProvider::GetAccountFolder(uint32_t accountId) {
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupAccountFolder(accountId, &id) == LookupStatus::Exists) {
+    auto accountStatus = LookupAccountFolder(accountId, &id);
+    if (accountStatus == LookupStatus::Error) return {};
+    if (accountStatus == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders[key] = id;
@@ -378,7 +382,9 @@ std::string GoogleDriveProvider::GetAppFolder(uint32_t accountId, uint32_t appId
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupAppFolder(accountId, appId, &id) == LookupStatus::Exists) {
+    auto appStatus = LookupAppFolder(accountId, appId, &id);
+    if (appStatus == LookupStatus::Error) return {};
+    if (appStatus == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders[key] = id;
@@ -434,8 +440,15 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                 }
             }
 
-            std::string id = FindDriveFolder(seg, current);
-            if (id.empty()) {
+            std::string id;
+            auto childStatus = FindDriveFolderStatus(seg, current, &id);
+            if (childStatus == LookupStatus::Error) {
+                // A failed lookup (quota, timeout, auth) is NOT "missing".
+                // Creating here would fork a duplicate folder tree on every
+                // transient failure, which then costs even more query quota.
+                return LookupStatus::Error;
+            }
+            if (childStatus == LookupStatus::Missing) {
                 if (!create) return LookupStatus::Missing;
                 if (!createLock.owns_lock()) createLock.lock();
                 // Re-check cache after acquiring the creation lock.
@@ -449,8 +462,8 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                     }
                 }
                 id = CreateDriveFolder(seg, current);
+                if (id.empty()) return LookupStatus::Error;
             }
-            if (id.empty()) return LookupStatus::Error;
 
             {
                 std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
@@ -827,13 +840,25 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
             if (token.empty()) return UploadStatus::Error;
             uploadHdrs[0] = "Authorization: Bearer " + token;
         }
+        if (QuotaCooldownActive()) {
+            LOG("[GDrive] Upload '%s' deferred: quota cooldown active (%llds left)",
+                name.c_str(), (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+            return UploadStatus::Error;
+        }
         ThrottleApiCall();
         r = Request(method, "www.googleapis.com", path, body, uploadHdrs);
         bool rateLimited = IsRateLimited(r.status, r.body);
         bool timedOut = (r.status == 0);
-        if (!rateLimited && !timedOut) break;
-        if (rateLimited)
+        if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+            if (r.status == 403) {
+                EnterQuotaCooldown();
+                LOG("[GDrive] Upload quota exhausted (HTTP 403); pausing provider calls for %llds",
+                    (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+                break;
+            }
+        }
+        if (!rateLimited && !timedOut) break;
         LOG("[GDrive] Upload %s (attempt %d, HTTP %d)",
             rateLimited ? "rate limited" : "timeout", attempt + 1, r.status);
     }
@@ -890,9 +915,21 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
             if (token.empty()) return UploadStatus::Error;
             initHdrs[0] = "Authorization: Bearer " + token;
         }
+        if (QuotaCooldownActive()) {
+            LOG("[GDrive] Resumable init '%s' deferred: quota cooldown active (%llds left)",
+                name.c_str(), (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+            return UploadStatus::Error;
+        }
         ThrottleApiCall();
         initResp = Request(method, "www.googleapis.com", initPath, metaJson, initHdrs);
-        if (!IsRateLimited(initResp.status, initResp.body)) break;
+        bool initRateLimited = IsRateLimited(initResp.status, initResp.body);
+        if (initRateLimited && initResp.status == 403) {
+            EnterQuotaCooldown();
+            LOG("[GDrive] Resumable init quota exhausted (HTTP 403); pausing provider calls for %llds",
+                (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+            break;
+        }
+        if (!initRateLimited) break;
         LOG("[GDrive] Rate limited (resumable init attempt %d), backing off %ds",
             attempt + 1, attempt + 1);
     }
@@ -926,11 +963,22 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
         if (attempt > 0) {
             std::this_thread::sleep_for(std::chrono::seconds(attempt * 2));
         }
+        if (QuotaCooldownActive()) {
+            LOG("[GDrive] Resumable upload '%s' deferred: quota cooldown active (%llds left)",
+                name.c_str(), (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+            return UploadStatus::Error;
+        }
         ThrottleApiCall();
         dataResp = RequestUrl("PUT", sessionUrl, dataBody, dataHdrs);
         if (dataResp.status == 200 || dataResp.status == 201) break;
-        if (!IsRateLimited(dataResp.status, dataResp.body) &&
-            dataResp.status != 0 && dataResp.status != 503) break;
+        bool dataRateLimited = IsRateLimited(dataResp.status, dataResp.body);
+        if (dataRateLimited && dataResp.status == 403) {
+            EnterQuotaCooldown();
+            LOG("[GDrive] Resumable upload quota exhausted (HTTP 403); pausing provider calls for %llds",
+                (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+            break;
+        }
+        if (!dataRateLimited && dataResp.status != 0 && dataResp.status != 503) break;
         LOG("[GDrive] Resumable upload '%s' retry %d (HTTP %d)",
             name.c_str(), attempt + 1, dataResp.status);
     }
@@ -1140,6 +1188,11 @@ bool GoogleDriveProvider::Upload(const std::string& path,
 bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
     // Drive has no batch upload API. Parallel workers mirror native (10 max, MB-capped).
     if (items.empty()) return true;
+    if (QuotaCooldownActive()) {
+        LOG("[GDriveProvider] UploadBatch deferred: quota cooldown active (%llds left)",
+            (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+        return false;
+    }
 
     // Per-batch throughput telemetry: wall time + rate-limit hit delta.
     auto batchStart = std::chrono::steady_clock::now();
@@ -1255,12 +1308,21 @@ bool GoogleDriveProvider::Download(const std::string& path,
         LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
         return false;
     }
-    if (status != LookupStatus::Exists)
+    if (status != LookupStatus::Exists) {
+        LOG("[GDriveProvider] Download: folder lookup failed for '%s'", path.c_str());
         return false;
+    }
 
-    auto fileId = FindFileInFolder(leafName, parentId);
-    if (fileId.empty()) {
+    // Use the status-returning lookup: a quota/transport error must not be
+    // reported as "not found", or callers may treat live data as missing.
+    std::string fileId;
+    auto fileStatus = FindFileInFolderStatus(leafName, parentId, &fileId);
+    if (fileStatus == LookupStatus::Missing) {
         LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
+        return false;
+    }
+    if (fileStatus != LookupStatus::Exists || fileId.empty()) {
+        LOG("[GDriveProvider] Download: file lookup failed for '%s'", path.c_str());
         return false;
     }
 

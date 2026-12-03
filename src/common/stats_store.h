@@ -15,7 +15,7 @@ namespace StatsStore {
 using CloudPullAllFn =
     std::function<bool(std::unordered_map<uint32_t, std::string>& out)>;
 using CloudPushAllFn =
-    std::function<void(const std::unordered_map<uint32_t, std::string>& all)>;
+    std::function<bool(const std::unordered_map<uint32_t, std::string>& all)>;
 // Read one legacy per-app blob for migration into the account blob.
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
 // Read one legacy Playtime/<appId>.bin for migration recovery.
@@ -135,6 +135,9 @@ bool ResetForAccountSwitch(uint32_t newAccountId);
 // Test-only: reset all per-account state plus the last-seen account id so tests
 // start clean regardless of order. Never call from production.
 void ResetForTesting();
+
+// Test-only: true when a failed/queued push still owes the cloud an update.
+bool IsAccountBlobDirtyForTesting();
 
 // Re-pull + merge each app's cloud blob; returns apps whose playtime advanced
 // (another device played) for a live notification. Runs in the background.

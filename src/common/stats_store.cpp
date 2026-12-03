@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 #include <thread>
+#include <atomic>
 #include <unordered_set>
 #include <condition_variable>
 
@@ -713,7 +714,10 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
         lock.unlock();
         {
             std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
-            push(snapshot);
+            if (!push(snapshot)) {
+                LOG("[Stats] Account switch: outgoing blob push failed for account %u; "
+                    "cannot retry after the switch", oldAccountId);
+            }
         }
         lock.lock();
     }
@@ -751,6 +755,11 @@ void ResetForTesting() {
     g_accountBlobDirty = false;
     g_lastSeenAccountId = 0;
     g_diskAccountId = 0;
+}
+
+bool IsAccountBlobDirtyForTesting() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_accountBlobDirty;
 }
 
 // Import native UserGameStats + schema blobs. Caller holds g_mutex.
@@ -1674,6 +1683,8 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
 }
 
 // Push account blob if dirty. Serialized, detached worker (curl blocks).
+static void SchedulePushRetry();
+
 static void PushAccountBlobIfDirty() {
     CloudPushAllFn push;
     std::unordered_map<uint32_t, std::string> snapshot;
@@ -1699,7 +1710,39 @@ static void PushAccountBlobIfDirty() {
                 return;
             }
         }
-        push(snapshot);
+        if (!push(snapshot)) {
+            // Transient failure (quota cooldown / unavailable merge base): keep
+            // the local blob dirty so the next trigger retries it instead of
+            // silently dropping this session's playtime and achievements.
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (g_accountIdProvider && g_accountIdProvider() == snapshotAccountId)
+                    g_accountBlobDirty = true;
+            }
+            LOG("[Stats] PushAccountBlob failed; keeping local stats dirty for a later retry");
+            SchedulePushRetry();
+        }
+    }).detach();
+}
+
+// A failed account-blob push is retried once a minute (bounded) so a quota
+// cooldown longer than the in-memory queue's backoff cannot lose the stats.
+static std::atomic<bool> g_pushRetryInFlight{false};
+
+static void SchedulePushRetry() {
+    if (g_pushRetryInFlight.exchange(true)) return;
+    std::thread([] {
+        for (int i = 0; i < 30; ++i) {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            bool dirty = false;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                dirty = g_accountBlobDirty;
+            }
+            if (!dirty) break;
+            PushAccountBlobIfDirty();
+        }
+        g_pushRetryInFlight.store(false);
     }).detach();
 }
 

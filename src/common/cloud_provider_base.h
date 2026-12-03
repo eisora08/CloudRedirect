@@ -22,6 +22,17 @@ extern std::atomic<uint64_t> g_rateLimitHits;
 // 24 MB). Lower keeps each large blob above the request receive timeout.
 extern std::atomic<uint64_t> g_uploadInFlightCapBytes;
 
+// Process-wide hard-quota cooldown (HTTP 403 + rateLimitExceeded).
+// Google's per-user query quota is enforced per minute; retrying within the
+// same minute only burns more of it. While the cooldown is active every API
+// request fails fast instead of hitting the network, so a single quota
+// exhaustion cannot snowball into a retry storm across worker threads.
+// seconds < 0 selects the escalating default (60s -> 120s -> 300s) so repeated
+// exhaustion after a cooldown gives the shared quota time to actually recover.
+void EnterQuotaCooldown(int seconds = -1);
+bool QuotaCooldownActive();
+int64_t QuotaCooldownRemainingMs();
+
 struct TransportOptions {
     bool allowInsecureHttp = false;   // permit plaintext http:// (LAN MinIO/Garage)
     bool allowInsecureTls  = false;   // skip TLS cert verification (self-signed)

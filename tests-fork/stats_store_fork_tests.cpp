@@ -293,11 +293,12 @@ static std::shared_ptr<SeedRun> RunSeed(int caseNo, BlobMap blob, const BlobMap*
     StatsStore::SetAccountIdProvider([] { return 1397805883u; });
     StatsStore::SetCloudProvider(
         [blob](BlobMap& out) { out = blob; return true; },
-        [run](const BlobMap& all) {
+        [run](const BlobMap& all) -> bool {
             std::lock_guard<std::mutex> lock(run->mtx);
             run->pushed = all;
             run->pushSeen = true;
             run->cv.notify_all();
+            return true;
         },
         [run, probes](uint32_t appId) -> std::string {
             {
@@ -651,6 +652,32 @@ static void StoreFirstUnlockUsesSchemaAndPreservesNumericStats() {
     CHECK(disk.achievements[0].unlockTimes[0] == saved.achievements[0].unlockTimes[0]);
 }
 
+// A failed account-blob push must leave the blob dirty so the session's stats
+// are retried instead of being silently dropped by an exhausted quota.
+static void FailedPushKeepsStatsDirty() {
+    SetUpStatsStore(15, true);
+    auto run = std::make_shared<SeedRun>();
+    StatsStore::SetCloudProvider(
+        [](BlobMap& out) { out.clear(); return true; },
+        [run](const BlobMap& all) -> bool {
+            std::lock_guard<std::mutex> lock(run->mtx);
+            run->pushed = all;
+            run->pushSeen = true;
+            run->cv.notify_all();
+            return false;   // simulate quota cooldown / unavailable merge base
+        });
+    StatsStore::StartSession(kStatsApp);
+    StatsStore::EndSession(kStatsApp);
+    bool pushed = false;
+    {
+        std::unique_lock<std::mutex> lock(run->mtx);
+        pushed = run->cv.wait_for(lock, std::chrono::seconds(10),
+                                  [&] { return run->pushSeen; });
+    }
+    CHECK(pushed);
+    CHECK(StatsStore::IsAccountBlobDirtyForTesting());
+}
+
 int main() {
     ReconcileKeepsOtherDevicesMinutes();
     ReconcileAddsShortfallToOwnField();
@@ -681,6 +708,7 @@ int main() {
     StoreDiskFailureIsNotAcknowledged();
     StoreResetKeepsSchemaAndPlaytime();
     StoreFirstUnlockUsesSchemaAndPreservesNumericStats();
+    FailedPushKeepsStatsDirty();
     for (const auto& root : g_tempRoots) {
         std::error_code ec;
         std::filesystem::remove_all(root, ec);

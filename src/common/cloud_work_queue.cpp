@@ -1,5 +1,6 @@
 #include "cloud_work_queue.h"
 #include "cloud_storage.h"
+#include "cloud_provider_base.h"
 #include "local_storage.h"
 #include "log.h"
 #include <algorithm>
@@ -143,7 +144,11 @@ void ShowErrorDialog(const std::string& message) {
 
 static void OnCloudFailure(const char* operation, const std::string& path) {
     int fails = ++g_consecutiveFails;
-    if (fails == FAIL_THRESHOLD) {
+    if (fails == FAIL_THRESHOLD && QuotaCooldownActive()) {
+        // Not an actionable sync failure: the provider asked us to pause.
+        LOG("[CloudStorage] %s failure threshold reached during quota cooldown; "
+            "suppressing dialog for %s", operation, path.c_str());
+    } else if (fails == FAIL_THRESHOLD) {
         std::string provName = g_provider ? g_provider->Name() : "Cloud";
         ShowErrorDialog(
             provName + " sync error: " + std::string(operation) +
@@ -260,6 +265,12 @@ static void WorkerLoop(int threadId) {
     LOG("[CloudStorage] Background worker %d started", threadId);
     int consecutiveFailures = 0;
     while (g_workerRunning) {
+        // Provider asked us to pause: do not dispatch work at all. Each call
+        // would otherwise fail fast and only churn logs/retry counters.
+        if (QuotaCooldownActive()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            continue;
+        }
         WorkItem item;
         {
             std::unique_lock<std::mutex> lock(g_queueMutex);
@@ -269,6 +280,9 @@ static void WorkerLoop(int threadId) {
             };
             auto havePending = [&]() {
                 if (!g_workerRunning) return true;
+                // Provider-wide pause: nothing is dispatchable, even if items
+                // are already eligible. Waiting workers must not bypass this.
+                if (QuotaCooldownActive()) return false;
                 for (const auto& queued : g_workQueue) {
                     if (eligibleNow(queued)) return true;
                 }
@@ -282,6 +296,16 @@ static void WorkerLoop(int threadId) {
                     if (g_activePaths.count(queued.cloudPath)) continue;
                     if (queued.notBefore < soonest) soonest = queued.notBefore;
                 }
+                // Wake when the cooldown expires, not only when an item's own
+                // notBefore comes due; otherwise workers sleep through the end
+                // of the park and uploads stall until the next enqueue.
+                int64_t cooldownMs = QuotaCooldownRemainingMs();
+                if (cooldownMs > 0) {
+                    auto cooldownEnd = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(cooldownMs + 50);
+                    if (soonest == kNoDeferred || cooldownEnd < soonest)
+                        soonest = cooldownEnd;
+                }
                 if (soonest == kNoDeferred) {
                     g_queueCV.wait(lock);
                 } else {
@@ -290,6 +314,7 @@ static void WorkerLoop(int threadId) {
                 if (!g_workerRunning && g_workQueue.empty()) break;
             }
             if (!g_workerRunning && g_workQueue.empty()) break;
+            if (QuotaCooldownActive()) continue;
 
             auto workIt = std::find_if(g_workQueue.begin(), g_workQueue.end(),
                 [&](const WorkItem& queued) { return eligibleNow(queued); });
@@ -343,11 +368,37 @@ static void WorkerLoop(int threadId) {
         // Capture before potential move (UB after move).
         const bool itemBestEffort = item.bestEffort;
         const auto itemType = item.type;
+
+        // The backoff sleep above can cross into a quota cooldown. A provider
+        // pause is not an item failure: defer it untouched (retry counters
+        // preserved) instead of burning an attempt against an exhausted quota.
+        if (QuotaCooldownActive()) {
+            int64_t deferMs = QuotaCooldownRemainingMs() + 250;
+            item.notBefore = std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(deferMs);
+            LOG("[CloudStorage] Worker %d deferring %s for %lld ms (quota cooldown)",
+                threadId, activePath.c_str(), (long long)deferMs);
+            RequeueFromWorker(std::move(item));
+            {
+                std::lock_guard<std::mutex> lk(g_queueMutex);
+                auto it = g_activePaths.find(activePath);
+                if (it != g_activePaths.end() && --it->second <= 0)
+                    g_activePaths.erase(it);
+                if (itemBestEffort) ClearActiveBestEffortLocked(activePath);
+                if (itemType == WorkItem::Delete) ClearActiveDeleteLocked(activePath);
+                --g_activeWorkers;
+            }
+            g_drainCV.notify_all();
+            g_queueCV.notify_all();
+            continue;
+        }
+
         bool success = false;
         bool uploadedBytes = false;
         bool requeued = false;
         bool droppedAsStale = false;
         bool faulted = false;
+        bool deferredForQuota = false;
         try {
             switch (item.type) {
             case WorkItem::Upload:
@@ -358,6 +409,19 @@ static void WorkerLoop(int threadId) {
                             threadId, item.cloudPath.c_str());
                         OnCloudSuccess();
                         success = true;
+                        break;
+                    }
+                    if (exists == ICloudProvider::ExistsStatus::Error &&
+                        QuotaCooldownActive()) {
+                        int64_t deferMs = QuotaCooldownRemainingMs() + 250;
+                        item.notBefore = std::chrono::steady_clock::now()
+                            + std::chrono::milliseconds(deferMs);
+                        LOG("[CloudStorage] BG upload deferred [%d]: %s "
+                            "(quota cooldown, %lld ms)", threadId,
+                            item.cloudPath.c_str(), (long long)deferMs);
+                        deferredForQuota = true;
+                        requeued = RequeueFromWorker(std::move(item));
+                        if (!requeued) droppedAsStale = true;
                         break;
                     }
                     if (exists == ICloudProvider::ExistsStatus::Error && item.existsCheckRetries++ < 3) {
@@ -386,6 +450,18 @@ static void WorkerLoop(int threadId) {
                     OnCloudSuccess();
                     success = true;
                     uploadedBytes = true;
+                } else if (QuotaCooldownActive()) {
+                    // Provider parked by this failure: keep the item and its
+                    // retry budget. Requeue for just after the cooldown ends.
+                    int64_t deferMs = QuotaCooldownRemainingMs() + 250;
+                    item.notBefore = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(deferMs);
+                    LOG("[CloudStorage] BG upload deferred after quota 403 [%d]: %s "
+                        "(%lld ms, retries preserved)", threadId,
+                        item.cloudPath.c_str(), (long long)deferMs);
+                    deferredForQuota = true;
+                    requeued = RequeueFromWorker(std::move(item));
+                    if (!requeued) droppedAsStale = true;
                 } else {
                     LOG("[CloudStorage] BG upload FAILED [%d]: %s", threadId, item.cloudPath.c_str());
                     OnCloudFailure("Upload", item.cloudPath);
@@ -405,6 +481,16 @@ static void WorkerLoop(int threadId) {
                     LOG("[CloudStorage] BG delete OK [%d]: %s", threadId, item.cloudPath.c_str());
                     OnCloudSuccess();
                     success = true;
+                } else if (QuotaCooldownActive()) {
+                    int64_t deferMs = QuotaCooldownRemainingMs() + 250;
+                    item.notBefore = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(deferMs);
+                    LOG("[CloudStorage] BG delete deferred after quota 403 [%d]: %s "
+                        "(%lld ms, retries preserved)", threadId,
+                        item.cloudPath.c_str(), (long long)deferMs);
+                    deferredForQuota = true;
+                    requeued = RequeueFromWorker(std::move(item));
+                    if (!requeued) droppedAsStale = true;
                 } else {
                     LOG("[CloudStorage] BG delete FAILED [%d]: %s", threadId, item.cloudPath.c_str());
                     OnCloudFailure("Delete", item.cloudPath);
@@ -437,7 +523,7 @@ static void WorkerLoop(int threadId) {
 
         if (success)
             consecutiveFailures = 0;
-        else
+        else if (!deferredForQuota)
             ++consecutiveFailures;
 
         {

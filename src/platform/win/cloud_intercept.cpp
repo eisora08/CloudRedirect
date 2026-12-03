@@ -4929,22 +4929,28 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         },
         // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
         // another device) and upload once; skip if nothing changed.
-        [](const std::unordered_map<uint32_t, std::string>& all) {
+        [](const std::unordered_map<uint32_t, std::string>& all) -> bool {
             // This runs on a detached worker (off Steam's net thread). Register
             // with the in-flight drain so CloudStorage::Shutdown waits for the
             // provider read below before tearing g_provider down (UAF guard).
             CloudStorage::InflightSyncScope guard;
-            if (!guard.entered) return;
+            if (!guard.entered) return false;
 
             uint32_t accountId = GetAccountId();
-            if (accountId == 0) return;
+            if (accountId == 0) return false;
 
-            // Read the current account blob as the merge base.
+            // Read the current account blob as the merge base. Distinguish a
+            // genuinely missing blob from a transient failure: merging onto an
+            // empty root and uploading would clobber every other app's stats.
             Json::Value root = Json::Object();
             std::vector<uint8_t> cur;
-            if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                    nullptr, cur) && !cur.empty()) {
+            auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur);
+            if (fetch == CloudStorage::MetadataFetch::Error) {
+                LOG("[Stats] Account stats push deferred: merge base unavailable");
+                return false;
+            }
+            if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
                 Json::Value parsed = Json::Parse(
                     std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
                 if (parsed.type == Json::Type::Object) root = std::move(parsed);
@@ -4973,11 +4979,12 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                     changed = true;
                 }
             }
-            if (!changed) return;  // nothing to write
+            if (!changed) return true;  // nothing to write
 
             std::string merged = Json::Stringify(root);
             CloudStorage::UploadCloudMetadataTextAsync(
                 accountId, CloudIntercept::kAccountScopeAppId, "stats.json", merged);
+            return true;
         },
         // pullLegacy: read one app's old per-app blob for migration into the account blob.
         [](uint32_t appId) -> std::string {

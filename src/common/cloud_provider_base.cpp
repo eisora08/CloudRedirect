@@ -20,6 +20,73 @@ std::atomic<uint64_t> g_rateLimitHits{0};
 // config.json "upload_inflight_mb" at DLL init.
 std::atomic<uint64_t> g_uploadInFlightCapBytes{24ull << 20};
 
+namespace {
+
+int64_t SteadyNowMs() {
+    using namespace std::chrono;
+    return (int64_t)duration_cast<milliseconds>(
+        steady_clock::now().time_since_epoch()).count();
+}
+
+// Set only when a provider returns a hard 403 quota error. 0 means inactive.
+std::atomic<int64_t> g_quotaCooldownUntilMs{0};
+
+// Escalation state: repeated quota hits after a cooldown mean the shared
+// per-user quota has not recovered yet, so the next park should be longer.
+std::atomic<int> g_quotaHitStreak{0};
+std::atomic<int64_t> g_lastQuotaHitMs{0};
+
+int NextQuotaCooldownSeconds() {
+    // Must exceed the longest cooldown (300s): otherwise a probe fired at the
+    // end of a 300s park lands outside the window and resets the escalation,
+    // so an externally exhausted shared quota is re-probed every minute.
+    constexpr int64_t kStreakWindowMs = 15 * 60 * 1000;
+    int64_t now = SteadyNowMs();
+    int64_t last = g_lastQuotaHitMs.load(std::memory_order_relaxed);
+    int streak = (now - last > kStreakWindowMs)
+        ? 0 : g_quotaHitStreak.load(std::memory_order_relaxed);
+    streak += 1;
+    g_quotaHitStreak.store(streak, std::memory_order_relaxed);
+    g_lastQuotaHitMs.store(now, std::memory_order_relaxed);
+    if (streak <= 1) return 60;
+    if (streak == 2) return 120;
+    return 300;
+}
+
+// A synthetic 403 body so IsRateLimited() still classifies the response as a
+// quota error (callers must not mistake it for a permissions failure).
+HttpResp QuotaCooldownResponse() {
+    HttpResp r;
+    r.status = 403;
+    r.body = "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}";
+    return r;
+}
+
+} // namespace
+
+void EnterQuotaCooldown(int seconds) {
+    if (seconds < 0) {
+        seconds = NextQuotaCooldownSeconds();
+    } else if (seconds == 0) {
+        seconds = 60;
+    }
+    int64_t until = SteadyNowMs() + (int64_t)seconds * 1000;
+    int64_t cur = g_quotaCooldownUntilMs.load(std::memory_order_relaxed);
+    while (cur < until &&
+           !g_quotaCooldownUntilMs.compare_exchange_weak(
+               cur, until, std::memory_order_relaxed)) {
+    }
+}
+
+bool QuotaCooldownActive() {
+    return g_quotaCooldownUntilMs.load(std::memory_order_relaxed) > SteadyNowMs();
+}
+
+int64_t QuotaCooldownRemainingMs() {
+    int64_t rem = g_quotaCooldownUntilMs.load(std::memory_order_relaxed) - SteadyNowMs();
+    return rem > 0 ? rem : 0;
+}
+
 // ── ParsePath ──────────────────────────────────────────────────────────────
 
 bool CloudProviderBase::ParsePath(const std::string& path,
@@ -246,6 +313,13 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
                 LogTag(), method, path.c_str(), attempt + 1, delayMs);
             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
         }
+        if (QuotaCooldownActive()) {
+            LOG("%s Quota cooldown active (%llds left), failing %s %s fast",
+                LogTag(),
+                (long long)((QuotaCooldownRemainingMs() + 999) / 1000),
+                method, path.c_str());
+            return QuotaCooldownResponse();
+        }
         auto token = GetAccessToken();
         if (token.empty()) {
             LOG("%s ApiRequest: no access token for %s %s", LogTag(), method, path.c_str());
@@ -263,9 +337,26 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         }
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
-        if (!rateLimited && !timedOut) return lastResp;
+        if (!rateLimited && !timedOut) {
+            // A real answer proves the quota is usable again: drop the
+            // escalation so the next exhaustion starts back at 60s.
+            g_quotaHitStreak.store(0, std::memory_order_relaxed);
+            g_lastQuotaHitMs.store(0, std::memory_order_relaxed);
+            return lastResp;
+        }
         if (rateLimited)
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+        if (rateLimited && lastResp.status == 403) {
+            // Per-user quota exhausted for this minute: retrying now is useless
+            // and multiplies cost across every worker. Fail the call, park all
+            // provider traffic for a minute, and let the caller's own retry
+            // (queue backoff / app-level fallback) pick it up afterwards.
+            EnterQuotaCooldown();
+            LOG("%s Quota exhausted (HTTP 403) for %s %s; pausing provider calls for %llds",
+                LogTag(), method, path.c_str(),
+                (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+            return lastResp;
+        }
         LOG("%s %s (%s attempt %d, HTTP %d), retrying",
             LogTag(), rateLimited ? "Rate limited" : "Timeout",
             method, attempt + 1, lastResp.status);

@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Shared user-facing version (X.Y.Z) -->
-    <ReleaseVersion>2.6.7.1</ReleaseVersion>
+    <ReleaseVersion>2.6.7.2</ReleaseVersion>
 
     <!-- Optional pre-release suffix (e.g. -TEST1, -beta). Empty for stable releases.
          Appended to the user-facing version shown in Settings; AssemblyVersion stays numeric. -->
@@ -11,7 +11,7 @@
     <CoreGeneration>1.0</CoreGeneration>
     
     <!-- Per-platform revision counters - increment independently for platform hotfixes -->
-    <WindowsRevision>1</WindowsRevision>
+    <WindowsRevision>2</WindowsRevision>
     <LinuxRevision>1</LinuxRevision>
   </PropertyGroup>
 </Project>

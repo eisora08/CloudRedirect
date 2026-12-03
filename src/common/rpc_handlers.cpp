@@ -12,6 +12,7 @@
 #include "cloud_staging.h"
 #include "app_state.h"
 #include "cloud_storage.h"
+#include "cloud_provider_base.h"
 #include "cloud_metadata_paths.h"
 #include "forensic_util.h"
 #include "heal_overlay_util.h"
@@ -571,16 +572,27 @@ static std::string GetMachineName() {
 // the local manifest overlay so Steam's next sync sees the saves we already
 // promoted locally. Blobs are already durable on the provider (promote uploads
 // them via CAS before the state publish), so this only needs to land the state
-// JSON. Runs at most once per app per session on a background thread; a failed
-// heal retries on the next launch via this same changelist branch.
+// JSON. Runs on a background thread with a short per-app throttle so a
+// changelist storm cannot spawn duplicate heals; transient quota failures are
+// retried once the cooldown expires instead of waiting for the next launch.
 static void MaybeHealCloudDivergence(uint32_t accountId, uint32_t appId,
                                      uint64_t localCN, uint64_t cloudCN) {
     static std::mutex healOnceMutex;
-    static std::unordered_set<uint64_t> healedApps;
+    static std::unordered_map<uint64_t, std::chrono::steady_clock::time_point>
+        healAttempts;
     const uint64_t appKey = MakeAppAccountKey(accountId, appId);
+    if (QuotaCooldownActive()) {
+        LOG("[NS-HEAL] app=%u: quota cooldown active (%llds left) -- heal deferred",
+            appId, (long long)((QuotaCooldownRemainingMs() + 999) / 1000));
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(healOnceMutex);
-        if (!healedApps.insert(appKey).second) return;
+        const auto now = std::chrono::steady_clock::now();
+        auto it = healAttempts.find(appKey);
+        if (it != healAttempts.end() &&
+            now - it->second < std::chrono::seconds(15)) return;
+        healAttempts[appKey] = now;
     }
     LOG("[NS-HEAL] app=%u: cloud CN=%llu behind local CN=%llu -- re-publishing "
         "local manifest overlay to heal divergence", appId,
@@ -594,7 +606,7 @@ static void MaybeHealCloudDivergence(uint32_t accountId, uint32_t appId,
         if (result.status != CloudStorage::StateFetchStatus::Ok &&
             result.status != CloudStorage::StateFetchStatus::NotFound) {
             LOG("[NS-HEAL] app=%u: cloud fetch failed (status=%d); heal deferred, "
-                "will retry next launch", appId, static_cast<int>(result.status));
+                "will retry on the next changelist", appId, static_cast<int>(result.status));
             return;
         }
         CloudStorage::CloudAppState state = std::move(result.state);
@@ -614,7 +626,7 @@ static void MaybeHealCloudDivergence(uint32_t accountId, uint32_t appId,
         size_t cloudBefore = state.files.size();
         HealOverlayLocalOntoCloud(state, localManifest, localCN);
         if (!CloudStorage::PublishCloudState(accountId, appId, state, /*lockOnly=*/false)) {
-            LOG("[NS-HEAL] app=%u: heal publish failed; will retry next launch", appId);
+            LOG("[NS-HEAL] app=%u: heal publish failed; will retry on the next changelist", appId);
             return;
         }
         PendingOpsJournal::RecordUploadBatchEnd(accountId, appId);
@@ -681,6 +693,29 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0;
             uint64_t remoteCN = probeNeeded
                 ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
+            if (probeNeeded && remoteCN == 0 && QuotaCooldownActive()) {
+                // The probe itself was rate-limited. Keep the known-good cache
+                // and answer as "unchanged" instead of invalidating it and
+                // triggering a full re-list against an exhausted quota.
+                // Never echo a CN below the client's: Steam recorded its batch
+                // CN even when the cloud publish was deferred, and regressing it
+                // here makes Steam re-download/rewrite ("Unable to sync").
+                const uint64_t serveCN = (std::max)(cachedCN, clientChangeNumber);
+                LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe rate-limited; keeping cached "
+                    "CN=%llu (clientCN=%llu, serveCN=%llu)",
+                    appId, cachedCN, clientChangeNumber, serveCN);
+                if (clientChangeNumber > cachedCN) {
+                    const uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
+                    if (localCN > cachedCN)
+                        MaybeHealCloudDivergence(accountId, appId, localCN, cachedCN);
+                }
+                PB::Writer body;
+                body.WriteVarint(1, serveCN);
+                body.WriteVarint(3, 1); // is_only_delta = 1
+                body.WriteString(5, GetMachineName());
+                body.WriteVarint(6, cachedBuildId);
+                return body;
+            }
             if (probeNeeded && remoteCN == 0) {
                 // Probe failed; invalidate cache and fall through to full fetch.
                 LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe failed, invalidating cache",
@@ -699,10 +734,24 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 g_cachedAppBuildIdHwm.erase(cacheKey);
                 // Fall through to full fetch below
             } else {
-                LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), returning cached empty delta",
-                    appId, cachedCN);
+                // Cloud CN did not move, but the client may still be ahead from a
+                // batch whose cloud publish was deferred by the quota cooldown.
+                // Echo the client's CN so Steam never "syncs backwards" (61 -> 60)
+                // and re-uploads; heal will publish the pending batch later.
+                const uint64_t serveCN = (std::max)(cachedCN, clientChangeNumber);
+                if (clientChangeNumber > cachedCN) {
+                    LOG("[NS-CL] GetAppFileChangelist app=%u: CN unchanged (%llu) but client "
+                        "is ahead (%llu); serving %llu and scheduling heal",
+                        appId, cachedCN, clientChangeNumber, serveCN);
+                    const uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
+                    if (localCN > cachedCN)
+                        MaybeHealCloudDivergence(accountId, appId, localCN, cachedCN);
+                } else {
+                    LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), returning cached empty delta",
+                        appId, cachedCN);
+                }
                 PB::Writer body;
-                body.WriteVarint(1, cachedCN);
+                body.WriteVarint(1, serveCN);
                 body.WriteVarint(3, 1); // is_only_delta = 1
                 body.WriteString(5, GetMachineName());
                 body.WriteVarint(6, cachedBuildId);
@@ -892,9 +941,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 // Zero files = zero damage.
                 serveBranch = "failed-batch-empty";
                 responseIsDelta = true;
+                // Echo the client's CN: the batch was admitted by BeginBatch even
+                // though its publish was deferred. Returning the lower cloud CN
+                // would make Steam sync backwards and re-upload the same batch.
+                serverChangeNumber = clientChangeNumber;
                 LOG("[NS-CL] GetAppFileChangelist app=%u: clientCN=%llu > cloudCN=%llu "
-                    "(failed batch), returning empty delta to protect local saves",
-                    appId, clientChangeNumber, cloudCN);
+                    "(failed batch), returning empty delta at CN=%llu to protect local saves",
+                    appId, clientChangeNumber, cloudCN, serverChangeNumber);
                 if (guardLocalCN > cloudCN)
                     MaybeHealCloudDivergence(accountId, appId, guardLocalCN, cloudCN);
             } else if (alreadySentFull) {
@@ -1660,12 +1713,24 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
         if (cloud.status == CloudStorage::StateFetchStatus::Ok) {
             cloudCN = cloud.state.cn;
         } else if (cloud.status != CloudStorage::StateFetchStatus::NotFound) {
-            // Cloud CN unknown: assigning localCN+1 could regress the cloud CN.
-            // Fail the batch; Steam retries once the fetch resolves.
-            LOG("[NS] BeginBatch app=%u: cloud CN unverifiable (status=%d) -- failing batch "
-                "to avoid regressive CN; Steam will retry", appId,
-                static_cast<int>(cloud.status));
-            return RpcResult(PB::Writer(), kEResultFail);
+            if (QuotaCooldownActive()) {
+                // Quota exhausted: the cloud CN is unknowable right now, but failing
+                // the batch surfaces as Steam's "Unable to sync" dialog. Admit the
+                // batch from the best local knowledge instead; CompleteBatch commits
+                // locally and the heal path publishes once the quota recovers.
+                cloudCN = GetCachedCloudCN(accountId, appId);
+                if (cloudCN < localCN) cloudCN = localCN;
+                LOG("[NS] BeginBatch app=%u: cloud CN unverifiable (status=%d, quota cooldown) "
+                    "-- admitting batch from last-known CN=%llu",
+                    appId, static_cast<int>(cloud.status), cloudCN);
+            } else {
+                // Cloud CN unknown: assigning localCN+1 could regress the cloud CN.
+                // Fail the batch; Steam retries once the fetch resolves.
+                LOG("[NS] BeginBatch app=%u: cloud CN unverifiable (status=%d) -- failing batch "
+                    "to avoid regressive CN; Steam will retry", appId,
+                    static_cast<int>(cloud.status));
+                return RpcResult(PB::Writer(), kEResultFail);
+            }
         }
     }
     uint64_t assignedCN = (std::max)(localCN, cloudCN) + 1;
@@ -2178,17 +2243,9 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         std::chrono::steady_clock::now() - tPromote).count();
     LOG("[NS] CompleteBatch app=%u: promote done in %lldms (ok=%d)",
         appId, (long long)promoteMs, *promoteOk ? 1 : 0);
-    if (!*promoteOk) {
-        LOG("[NS] CompleteBatch app=%u: staged promotion failed; "
-            "leaving CN unchanged (Steam re-uploads next sync)", appId);
-        PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
-        BatchTracker_Clear(accountId, appId, batch.batchId);
-        ClearBatchCanonicalTokens(accountId, appId);
-        return PB::Writer();
-    }
-
-    // Advance the local CN/manifest now that the blobs are durable.
-    {
+    // Advance the local CN/manifest now that the blobs are durable. Extracted so
+    // the quota-deferred path below can commit locally without a remote publish.
+    auto commitLocalState = [&]() {
         // Cooperative acquire: hard lock_guard would block BMainLoop past the 15s watchdog.
         auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
         auto lock = CoopYield::LockCooperatively(*syncMtx);
@@ -2217,7 +2274,44 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         CloudStorage::SaveManifestSnapshot(accountId, appId, publishCN);
         LOG("[NS] CompleteBatch app=%u: local CN advanced to %llu + manifest saved",
             appId, (unsigned long long)publishCN);
+    };
+
+    if (!*promoteOk) {
+        if (QuotaCooldownActive()) {
+            // Blobs are durable in the local cache (PromoteStagedBatch validated
+            // them before UploadBatch was deferred). Commit locally so the batch
+            // is not lost, tell Steam it succeeded, and let the heal path upload
+            // the blobs + publish once the cooldown expires.
+            LOG("[NS] CompleteBatch app=%u: promote deferred by quota cooldown -- "
+                "committing locally at CN=%llu; cloud publish deferred",
+                appId, (unsigned long long)publishCN);
+            commitLocalState();
+            PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
+            BatchTracker_Clear(accountId, appId, batch.batchId);
+            ClearBatchCanonicalTokens(accountId, appId);
+            // Automatic heal once the provider is allowed to talk again. Bounded
+            // so an externally exhausted shared quota cannot leave a thread
+            // parked forever; the next changelist still retries after that.
+            std::thread([accountId, appId, publishCN]() {
+                for (int i = 0; i < 10 && QuotaCooldownActive(); ++i) {
+                    int64_t waitMs = QuotaCooldownRemainingMs();
+                    if (waitMs <= 0) break;
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(waitMs + 1000));
+                }
+                MaybeHealCloudDivergence(accountId, appId, publishCN, 0);
+            }).detach();
+            return PB::Writer();
+        }
+        LOG("[NS] CompleteBatch app=%u: staged promotion failed; "
+            "leaving CN unchanged (Steam re-uploads next sync)", appId);
+        PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
+        BatchTracker_Clear(accountId, appId, batch.batchId);
+        ClearBatchCanonicalTokens(accountId, appId);
+        return PB::Writer();
     }
+
+    commitLocalState();
 
     // Deferred to background thread: cloud state publish.
     // Captures batch metadata by value; the background thread owns it.

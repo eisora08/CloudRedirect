@@ -7,6 +7,7 @@
 #include "s3_provider.h"
 #include "r2_provider.h"
 #include "cloud_metadata_paths.h"
+#include "cloud_provider_base.h"
 #include "gc_grace.h"
 #include "cloud_staging.h"
 #include "file_util.h"
@@ -769,6 +770,10 @@ bool DownloadCloudMetadataWithLegacyFallback(uint32_t accountId, uint32_t appId,
     if (outUsedLegacy) *outUsedLegacy = false;
     if (!g_provider || !g_provider->IsAuthenticated()) return false;
 
+    // Provider traffic is parked: report a transient failure instead of probing
+    // (and instead of letting callers mistake the empty result for "missing").
+    if (QuotaCooldownActive()) return false;
+
     std::string canonicalPath = CloudMetadataPath(accountId, appId, canonicalName);
     const bool cacheableMissing =
         std::string_view(canonicalName) != kCNFilename &&
@@ -811,6 +816,8 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
                                        std::vector<uint8_t>& outData) {
     outData.clear();
     if (!g_provider || !g_provider->IsAuthenticated()) return MetadataFetch::Error;
+
+    if (QuotaCooldownActive()) return MetadataFetch::Error;
 
     std::string canonicalPath = CloudMetadataPath(accountId, appId, canonicalName);
     const bool cacheableMissing =
