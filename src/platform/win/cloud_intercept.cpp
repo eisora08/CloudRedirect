@@ -648,7 +648,7 @@ struct CompleteBatchInFlightMark {
     CompleteBatchInFlightMark& operator=(const CompleteBatchInFlightMark&) = delete;
 };
 
-// namespace state (auto-detected from stplug-in directory)
+// namespace state (auto-detected from the Lua directory)
 static std::unordered_set<uint32_t> g_namespaceApps;
 static std::mutex g_namespaceAppsMutex;
 
@@ -3344,7 +3344,7 @@ static int64_t __fastcall RecvPktMonitorHook(void* thisptr, CNetPacket* pkt) {
     return g_originalRecvPkt(thisptr, pkt);
 }
 
-// Lua file sync: stplug-in/*.lua via account-scope LuaArchive.zip + LuaManifest.json (appId=0).
+// Lua file sync: config\lua\*.lua via account-scope LuaArchive.zip + LuaManifest.json (appId=0).
 // Union/grow-only: luas are only added or extracted, never deleted across machines.
 
 static constexpr uint32_t LUA_SYNC_APPID = 0;
@@ -3354,8 +3354,21 @@ struct SyncState {
     std::unordered_set<std::string> files;
 };
 
+// Directory holding the user's Lua files. This fork keeps them in
+// config\lua; fall back to the legacy config\stplug-in if that is what exists.
+static std::string GetLuaDir() {
+    std::string luaDir = g_steamPath + "config\\lua\\";
+    std::error_code ec;
+    if (std::filesystem::exists(FileUtil::Utf8ToPath(luaDir), ec))
+        return luaDir;
+    std::string legacy = g_steamPath + "config\\stplug-in\\";
+    if (std::filesystem::exists(FileUtil::Utf8ToPath(legacy), ec))
+        return legacy;
+    return luaDir;   // default: config\lua (created on first sync)
+}
+
 static std::string GetLuaSyncStatePath() {
-    return g_steamPath + "config\\stplug-in\\.sync_state";
+    return GetLuaDir() + ".sync_state";
 }
 
 [[maybe_unused]] static SyncState ReadSyncState() {
@@ -3437,7 +3450,7 @@ static bool IsValidLuaContent(const uint8_t* data, size_t len) {
 
 static std::vector<LuaFile> ReadLocalLuaFiles() {
     std::vector<LuaFile> files;
-    std::string dir = g_steamPath + "config\\stplug-in\\";
+    std::string dir = GetLuaDir();
     // Wide enumeration; ANSI would return 8.3 short names for non-Latin-1
     // filenames and rotate them into different lua records every launch.
     auto dirWide = FileUtil::Utf8ToPath(dir).wstring();
@@ -3575,7 +3588,7 @@ static void SyncLuaFiles() {
         return;
     }
 
-    std::string luaDir = g_steamPath + "config\\stplug-in\\";
+    std::string luaDir = GetLuaDir();
     uint64_t now = NowUnix();
 
     auto manifestData = CloudStorage::RetrieveBlob(accountId, LUA_SYNC_APPID, "LuaManifest.json");
@@ -3697,7 +3710,7 @@ static void SyncLuaFiles() {
                 if (dot != std::string::npos) {
                     uint32_t appId = (uint32_t)strtoul(lf.filename.substr(0, dot).c_str(), nullptr, 10);
                     if (appId) {
-                        std::string luaPath = g_steamPath + "config\\stplug-in\\" + lf.filename;
+                        std::string luaPath = GetLuaDir() + lf.filename;
                         if (IsSelfUnlockingLua(luaPath, appId))
                             AddNamespaceApp(appId);
                     }
@@ -4400,9 +4413,10 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
 
     EvaluateCompat(false, Compat::Status::Audit);
 
-    // Auto-detect namespace apps from {steamPath}\config\stplug-in\*.lua, restricted to self-unlocking luas (base-game addappid for own id).
-    std::string pluginDir = g_steamPath + "config\\stplug-in\\*";
-    std::string pluginBase = g_steamPath + "config\\stplug-in\\";
+    // Auto-detect namespace apps from the Lua directory (*.lua), restricted to
+    // self-unlocking luas (base-game addappid for own id).
+    std::string pluginBase = GetLuaDir();
+    std::string pluginDir = pluginBase + "*";
     int totalLuas = 0, selfUnlocking = 0;
     // Wide enumeration; FindFirstFileA fails on non-ASCII g_steamPath.
     auto pluginDirWide = FileUtil::Utf8ToPath(pluginDir).wstring();
@@ -4433,7 +4447,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         } while (FindNextFileW(hFind, &fd));
         FindClose(hFind);
     } else {
-        LOG("[NS] Failed to scan stplug-in directory: %s (err=%u)",
+        LOG("[NS] Failed to scan lua directory: %s (err=%u)",
             pluginDir.c_str(), GetLastError());
     }
 
@@ -4511,7 +4525,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             // Load lua setManifestid pins (when auto_comment=false or app
             // is in pinned_apps). Wide enumeration for non-ASCII paths.
             if (g_manifestPinsEnabled.load()) {
-                std::string luaDir = g_steamPath + "config\\stplug-in\\";
+                std::string luaDir = GetLuaDir();
                 auto luaDirWide = FileUtil::Utf8ToPath(luaDir).wstring();
                 std::wstring pattern = luaDirWide + L"*.lua";
                 WIN32_FIND_DATAW fd;
