@@ -306,6 +306,22 @@ std::string GoogleDriveProvider::CreateDriveFolder(const std::string& name,
     }
     auto id = Json::Parse(r.body)["id"].str();
     LOG("[GDrive] CreateFolder '%s' -> %s (HTTP %d)", name.c_str(), id.c_str(), r.status);
+    if (id.empty()) return id;
+
+    // Idempotency guard: cross-machine eventual consistency can make a lookup
+    // miss a sibling that actually exists, so a create can fork a duplicate
+    // folder. Re-list right away; FindDriveFolderStatus keeps the oldest and
+    // merges children from any duplicates into it. Return the canonical id so
+    // callers use the surviving folder instead of the fresh duplicate.
+    std::string canonical;
+    if (FindDriveFolderStatus(name, parentId, &canonical) == LookupStatus::Exists &&
+        !canonical.empty()) {
+        if (canonical != id) {
+            LOG("[GDrive] CreateFolder '%s': adopted existing folder %s over new %s",
+                name.c_str(), canonical.c_str(), id.c_str());
+        }
+        return canonical;
+    }
     return id;
 }
 
