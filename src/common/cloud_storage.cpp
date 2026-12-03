@@ -1589,8 +1589,14 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             std::vector<uint8_t> data;
             std::string canonicalPath = CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
 
-            // Fast path: use blob index to resolve actual path in one call.
-            std::string resolved = ResolveBlobCloudPath(accountId, appId, filename);
+            // Fast path: resolve by content hash first. With duplicate folder
+            // trees, the same filename exists under several SHAs and the
+            // filename index would pick an arbitrary (wrong) version. The SHA
+            // index always points at the version the cloud state expects.
+            // Fall back to the name resolver for legacy blobs/{filename}.
+            std::string resolved = ResolveBlobCloudPathBySHA(accountId, appId, shaHex);
+            if (resolved.empty())
+                resolved = ResolveBlobCloudPath(accountId, appId, filename);
             if (!resolved.empty() && g_provider->Download(resolved, data)) {
                 // Verify content SHA matches the manifest-expected hash.
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
