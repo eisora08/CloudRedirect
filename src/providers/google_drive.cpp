@@ -21,10 +21,12 @@ using HttpUtil::Iso8601ToUnix;
 using HttpUtil::UnixToIso8601;
 using HttpUtil::HttpResp;
 
-// clasp (Google's Apps Script CLI) OAuth credentials
+// CloudRedirect's own Google Cloud project OAuth credentials (desktop client).
+// A dedicated project gives a per-user query budget instead of sharing the
+// clasp project's 1,000 units/min ceiling.
 static constexpr const char* CLIENT_ID =
-    "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com";
-static constexpr const char* CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
+    "297552746073-30jjshc6dk3hrsrah82n61pacncmlbml.apps.googleusercontent.com";
+static constexpr const char* CLIENT_SECRET = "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";
 
 std::string GoogleDriveProvider::BuildRefreshBody(const std::string& refreshToken) const {
     return "client_id=" + UrlEncode(CLIENT_ID) +
