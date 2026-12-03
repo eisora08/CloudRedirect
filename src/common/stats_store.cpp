@@ -1922,13 +1922,11 @@ void ResetStats(uint32_t appId) {
 
 // Migrate legacy per-app blobs into the consolidated account blob.
 static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
-    CloudPullLegacyFn pullLegacy;
     CloudListLegacyFn listLegacy;
     std::vector<uint32_t> missing;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_cloudPullLegacy && !g_cloudListLegacy) return;
-        pullLegacy = g_cloudPullLegacy;
+        if (!g_cloudListLegacy) return;
         listLegacy = g_cloudListLegacy;
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
@@ -1939,30 +1937,26 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     if (missing.empty()) return;
     // One search for every legacy blob of the account instead of one probe per
     // app: most apps never had one, and each probe is a network round-trip that
-    // delays the whole seed. The listing may say "absent" only when it is
-    // complete; otherwise every app it did not return is probed individually,
-    // exactly as before, so nothing is ever skipped for good.
+    // also costs budget (a Drive files.list is 100 quota units). Never fall back
+    // to per-app probing: a failed or partial listing is deferred to the next
+    // launch, because probing thousands of apps alone exhausts the provider quota.
+    if (!listLegacy) return;
     std::unordered_map<uint32_t, std::string> listed;
     bool complete = false;
-    bool listedOk = false;
-    if (listLegacy) {
-        listedOk = listLegacy(missing, listed, complete);   // network, off-lock
-        if (!listedOk) { listed.clear(); complete = false; }
+    if (!listLegacy(missing, listed, complete)) {
+        LOG("[Stats] Legacy blob listing unavailable; deferring migration (%zu candidate(s))",
+            missing.size());
+        return;
     }
-    size_t probed = 0, skipped = 0, migrated = 0;
+    size_t skipped = 0, migrated = 0;
     for (uint32_t appId : missing) {
         std::string legacy;
         auto found = listed.find(appId);
         if (found != listed.end()) {
             legacy = found->second;
-        } else if (listedOk && complete) {
-            ++skipped;
-            continue;
-        } else if (pullLegacy) {
-            legacy = pullLegacy(appId);   // network, off-lock
-            ++probed;
         } else {
-            continue;
+            if (complete) ++skipped;   // listing vouches: no such blob
+            continue;                   // incomplete: leave it for the next launch
         }
         if (legacy.empty()) continue;
         AppStats parsed;
@@ -1977,9 +1971,8 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
             appId, parsed.playtime.minutesForever);
     }
     LOG("[Stats] Legacy blob scan: %zu candidate(s), listing %s (%zu hit(s), complete=%d), "
-        "%zu probed, %zu skipped, %zu migrated",
-        missing.size(), listLegacy ? (listedOk ? "ok" : "failed") : "n/a",
-        listed.size(), (int)complete, probed, skipped, migrated);
+        "%zu skipped, %zu migrated",
+        missing.size(), "ok", listed.size(), (int)complete, skipped, migrated);
 }
 
 // Parse the first-format playtime JSON ({"LastPlayed","Playtime","Playtime2wks"}).

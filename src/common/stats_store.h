@@ -29,9 +29,9 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
 using CloudListLegacyFn = std::function<bool(const std::vector<uint32_t>& appIds,
                                              std::unordered_map<uint32_t, std::string>& out,
                                              bool& complete)>;
-// Optional. Replaces one network probe per app in the legacy migration; apps the
-// listing does not vouch for still go through pullLegacy, so a partial or failed
-// listing never skips anything.
+// Optional. Replaces one network probe per app in the legacy migration. A failed
+// or partial listing is deferred to the next launch instead of probing every app
+// (thousands of probes exhaust the provider quota).
 void SetCloudLegacyLister(CloudListLegacyFn lister);
 // Fetch the legacy first-format playtime blobs (Playtime/<appId>.bin) of the
 // given apps in one folder listing instead of one probe per app. Return false

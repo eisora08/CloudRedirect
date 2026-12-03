@@ -343,43 +343,38 @@ static void LegacyListingCompleteMigratesWithoutProbes() {
 }
 
 // A listing that cannot vouch for completeness (a lost page, a failed download)
-// still migrates what it found, and every other candidate is probed exactly as
-// before, so a blob the listing missed is still recovered.
-static void LegacyListingIncompleteProbesTheRest() {
+// still migrates what it found and leaves the rest for the next launch -- it
+// never probes per app (that is what drained the provider quota).
+static void LegacyListingIncompleteDefersTheRest() {
     BlobMap listing = {{200, Legacy(777)}};
     BlobMap probes = {{300, Legacy(999)}};
     auto run = RunSeed(2, {{100, AccountEntry(50)}}, &listing, true, false, probes);
-    CHECK((run->probed == std::vector<uint32_t>{300}));
+    CHECK(run->probed.empty());
     CHECK(SeededMinutes(200) == 777);
-    CHECK(SeededMinutes(300) == 999);
+    CHECK(SeededMinutes(300) == 0);   // deferred, not probed
     CHECK(run->WaitForPush());
     CHECK(run->pushed.count(200) == 1);
-    CHECK(run->pushed.count(300) == 1);
+    CHECK(run->pushed.count(300) == 0);
 }
 
 // A failed listing is ignored entirely, even if it returned something, and the
-// seed behaves exactly like upstream: one probe per candidate.
-static void LegacyListingFailedProbesEveryCandidate() {
+// migration is deferred: no per-app probing.
+static void LegacyListingFailedDefersEverything() {
     BlobMap listing = {{200, Legacy(777)}};   // came with "failed": must be ignored
     BlobMap probes = {{200, Legacy(555)}, {300, Legacy(999)}};
     auto run = RunSeed(3, {{100, AccountEntry(50)}}, &listing, false, true, probes);
-    CHECK((run->probed == std::vector<uint32_t>{200, 300}));
-    CHECK(SeededMinutes(200) == 555);
-    CHECK(SeededMinutes(300) == 999);
-    CHECK(run->WaitForPush());
-    CHECK(run->pushed.count(200) == 1);
-    CHECK(run->pushed.count(300) == 1);
+    CHECK(run->probed.empty());
+    CHECK(SeededMinutes(200) == 0);
+    CHECK(SeededMinutes(300) == 0);
 }
 
-// No lister at all (S3, local disk, an older wiring): upstream behaviour.
-static void NoLegacyListerProbesEveryCandidate() {
+// No lister at all (S3, local disk, an older wiring): nothing is probed.
+static void NoLegacyListerDefers() {
     BlobMap probes = {{300, Legacy(999)}};
     auto run = RunSeed(4, {{100, AccountEntry(50)}}, nullptr, false, false, probes);
-    CHECK((run->probed == std::vector<uint32_t>{200, 300}));
+    CHECK(run->probed.empty());
     CHECK(SeededMinutes(200) == 0);
-    CHECK(SeededMinutes(300) == 999);
-    CHECK(run->WaitForPush());
-    CHECK(run->pushed.count(300) == 1);
+    CHECK(SeededMinutes(300) == 0);
 }
 
 // The account blob always wins: a stale legacy blob for an app that already
@@ -693,9 +688,9 @@ int main() {
     MergeRealDevicesUnchanged();
     PullThenReconcileShowsDeckHours();
     LegacyListingCompleteMigratesWithoutProbes();
-    LegacyListingIncompleteProbesTheRest();
-    LegacyListingFailedProbesEveryCandidate();
-    NoLegacyListerProbesEveryCandidate();
+    LegacyListingIncompleteDefersTheRest();
+    LegacyListingFailedDefersEverything();
+    NoLegacyListerDefers();
     LegacyListingNeverOverridesAccountBlob();
     UserStatsInSyncIsNoOp();
     UserStatsChangeKeepsKnownSchema();
