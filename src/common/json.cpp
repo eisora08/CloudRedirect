@@ -213,7 +213,17 @@ struct Parser {
 };
 
 Value Parse(const std::string& json) {
-    Parser p{json.c_str(), 0, json.size()};
+    // Tolerate a UTF-8 byte-order mark. Editors and PowerShell's Set-Content
+    // happily prepend EF BB BF; without this the first byte is not a value
+    // starter, Parse returns Null, and callers see an empty document.
+    size_t start = 0;
+    if (json.size() >= 3 &&
+        static_cast<unsigned char>(json[0]) == 0xEF &&
+        static_cast<unsigned char>(json[1]) == 0xBB &&
+        static_cast<unsigned char>(json[2]) == 0xBF) {
+        start = 3;
+    }
+    Parser p{json.c_str(), start, json.size()};
     return p.parseValue();
 }
 
