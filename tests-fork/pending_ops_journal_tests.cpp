@@ -1,6 +1,7 @@
 #include "pending_ops_journal.h"
 
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <string>
 
@@ -157,6 +158,46 @@ void TestFailedPublishKeepsMarker() {
     CHECK(PJ::HasInterruptedUpload(kAccount, appId));
 }
 
+// A leftover UploadInProgress from a killed process must not pin the app to
+// empty changelist deltas forever: batches finish in seconds, so an old marker
+// is stale by definition. It is dropped so normal sync resumes.
+void TestStaleInProgressExpires() {
+    const uint32_t appId = 9;
+    PJ::Entry stale;
+    stale.operation = PJ::Operation::UploadInProgress;
+    stale.timeLastUpdated =
+        static_cast<uint32_t>(std::time(nullptr)) - 2 * 60 * 60;
+    PJ::RecordPending(kAccount, appId, {stale});
+
+    CHECK(HasOp(appId, PJ::Operation::UploadInProgress));
+    CHECK(!PJ::HasInterruptedUpload(kAccount, appId));
+    CHECK(!HasOp(appId, PJ::Operation::UploadInProgress));
+}
+
+// A fresh in-progress marker is still honoured (crash window protection).
+void TestFreshInProgressSurvives() {
+    const uint32_t appId = 10;
+    BeginSession(appId);
+    PJ::RecordUploadBatchStart(kAccount, appId);
+
+    CHECK(PJ::HasInterruptedUpload(kAccount, appId));
+    CHECK(HasOp(appId, PJ::Operation::UploadInProgress));
+}
+
+// UploadPending is intentionally long-lived: it records a publish that still
+// has to happen, so age alone must never clear it.
+void TestOldPendingStillBlocks() {
+    const uint32_t appId = 11;
+    PJ::Entry old;
+    old.operation = PJ::Operation::UploadPending;
+    old.timeLastUpdated =
+        static_cast<uint32_t>(std::time(nullptr)) - 30 * 24 * 60 * 60;
+    PJ::RecordPending(kAccount, appId, {old});
+
+    CHECK(PJ::HasInterruptedUpload(kAccount, appId));
+    CHECK(HasOp(appId, PJ::Operation::UploadPending));
+}
+
 } // namespace
 
 int main() {
@@ -174,6 +215,9 @@ int main() {
     TestBatchEndClearsPending();
     TestInterruptedBatchRecoveryCycle();
     TestFailedPublishKeepsMarker();
+    TestStaleInProgressExpires();
+    TestFreshInProgressSurvives();
+    TestOldPendingStillBlocks();
 
     std::filesystem::remove_all(root, ec);
 

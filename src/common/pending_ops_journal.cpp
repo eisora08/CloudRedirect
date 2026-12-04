@@ -369,7 +369,36 @@ bool HasPendingUpload(uint32_t accountId, uint32_t appId) {
 
 bool HasInterruptedUpload(uint32_t accountId, uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto entries = LoadEntriesUnlocked(accountId, appId);
+    std::optional<Entry> currentSession;
+    auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
+
+    // An UploadInProgress marker means a batch was running when it was written.
+    // Batches finish in seconds, so a marker this old cannot still be live: it is
+    // a leftover from a crashed or killed process. Leaving it would pin the app
+    // to empty changelist deltas forever (the marker only clears on a completed
+    // batch, which never runs if the app is never launched). UploadPending is
+    // deliberately long-lived, so only prune UploadInProgress.
+    constexpr uint64_t kStaleInProgressSeconds = 30ULL * 60;
+    const uint64_t now = static_cast<uint64_t>(std::time(nullptr));
+    bool pruned = false;
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+        [now, &pruned](const Entry& entry) {
+            if (entry.operation != Operation::UploadInProgress ||
+                entry.timeLastUpdated == 0)
+                return false;
+            const uint64_t updated = entry.timeLastUpdated;
+            if (now > updated && now - updated > kStaleInProgressSeconds) {
+                pruned = true;
+                return true;
+            }
+            return false;
+        }), entries.end());
+    if (pruned) {
+        LOG("[Journal] app=%u: dropped stale UploadInProgress marker (older than %llus)",
+            appId, (unsigned long long)kStaleInProgressSeconds);
+        SaveStateUnlocked(accountId, appId, entries, currentSession);
+    }
+
     for (const auto& entry : entries) {
         if (IsUploadOperation(entry.operation)) return true;
     }
