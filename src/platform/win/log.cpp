@@ -1,7 +1,11 @@
 #include "log.h"
 #include "file_util.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <ctime>
+#include <thread>
 #include <vector>
 
 namespace Log {
@@ -11,6 +15,16 @@ static std::mutex g_mutex;
 static std::string g_logPath;
 
 static constexpr long MAX_LOG_SIZE = 10 * 1024 * 1024;
+static constexpr auto FLUSH_INTERVAL = std::chrono::milliseconds(250);
+
+// Periodic flush thread: records go to the stdio buffer on every write and
+// reach the OS at most 250 ms later. A failed thread creation falls back to
+// flushing every record.
+static std::thread g_flushThread;
+static std::mutex g_flushMutex;
+static std::condition_variable g_flushCv;
+static std::atomic<bool> g_flushStop{false};
+static std::atomic<bool> g_asyncFlush{false};
 
 // Records up to STACK_BUF bytes go through a stack buffer with no heap
 // allocation; longer records (rare - a stack trace dump or a serialized
@@ -34,24 +48,34 @@ static FILE* OpenLog(const std::string& utf8Path) {
 static void WriteRecord(const char* data, size_t len) {
     if (!g_file || !data || len == 0) return;
     fwrite(data, 1, len, g_file);
-    fflush(g_file);
+    if (!g_asyncFlush.load(std::memory_order_relaxed))
+        fflush(g_file);
 }
 
-// Check file size and truncate if needed (caller must hold g_mutex)
-static void TruncateIfNeeded() {
+// Check file size and rotate if needed (caller must hold g_mutex).
+// Keeps one previous file as <log>.old instead of deleting the only copy.
+static void RotateIfNeeded() {
     if (!g_file) return;
     long pos = ftell(g_file);
     if (pos < 0 || pos < MAX_LOG_SIZE) return;
 
     fclose(g_file);
+    g_file = nullptr;
 
-    // Delete and reopen (no old-file rotation).
     auto logPathFs = FileUtil::Utf8ToPath(g_logPath);
-    if (!logPathFs.empty()) _wremove(logPathFs.c_str());
+    auto oldPathFs = FileUtil::Utf8ToPath(g_logPath + ".old");
+    bool rotated = false;
+    if (!logPathFs.empty() && !oldPathFs.empty()) {
+        _wremove(oldPathFs.c_str());  // best effort, replace previous rotation
+        rotated = (_wrename(logPathFs.c_str(), oldPathFs.c_str()) == 0);
+    }
+    // If renaming failed (e.g. file locked), fall back to the old truncate
+    // behaviour so the log never grows without bound.
+    if (!rotated && !logPathFs.empty()) _wremove(logPathFs.c_str());
 
     g_file = OpenLog(g_logPath);
     if (g_file) {
-        const char banner[] = "=== Log truncated (size limit reached) ===\n";
+        const char banner[] = "=== Log rotated (size limit reached) ===\n";
         WriteRecord(banner, sizeof(banner) - 1);
     }
 }
@@ -71,9 +95,44 @@ void Init(const char* path) {
                          lt.tm_hour, lt.tm_min, lt.tm_sec);
         if (n > 0) WriteRecord(buf, (size_t)n);
     }
+
+    if (!g_flushThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> flushLock(g_flushMutex);
+            g_flushStop.store(false, std::memory_order_release);
+        }
+        try {
+            g_flushThread = std::thread([] {
+                std::unique_lock<std::mutex> waitLock(g_flushMutex);
+                while (!g_flushStop.load(std::memory_order_acquire)) {
+                    g_flushCv.wait_for(waitLock, FLUSH_INTERVAL, [] {
+                        return g_flushStop.load(std::memory_order_acquire);
+                    });
+                    if (g_flushStop.load(std::memory_order_acquire)) break;
+                    waitLock.unlock();
+                    {
+                        std::lock_guard<std::mutex> lock(g_mutex);
+                        if (g_file) fflush(g_file);
+                    }
+                    waitLock.lock();
+                }
+            });
+            g_asyncFlush.store(true, std::memory_order_release);
+        } catch (...) {
+            g_asyncFlush.store(false, std::memory_order_release);
+        }
+    }
 }
 
 void Shutdown() {
+    {
+        std::lock_guard<std::mutex> flushLock(g_flushMutex);
+        g_flushStop.store(true, std::memory_order_release);
+    }
+    g_flushCv.notify_all();
+    if (g_flushThread.joinable()) g_flushThread.join();
+    g_asyncFlush.store(false, std::memory_order_release);
+
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file) {
         const char banner[] = "=== CloudRedirect unloaded ===\n";
@@ -87,7 +146,7 @@ void Write(const char* fmt, ...) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_file) return;
 
-    TruncateIfNeeded();
+    RotateIfNeeded();
     if (!g_file) return;
 
     // Build the full record into one buffer and emit with a single fwrite.
