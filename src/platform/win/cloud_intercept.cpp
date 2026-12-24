@@ -48,7 +48,9 @@
 #include <fstream>
 #include <optional>
 #include <chrono>
+#include <condition_variable>
 #include <limits>
+#include <memory>
 #include <thread>
 
 namespace AutoCloudScan { std::string GetAppName(const std::string& steamPath, uint32_t appId); }
@@ -538,24 +540,51 @@ static void NotifyCompatOnce() {
     NotifyUser(CR_NOTIFY_WARN, "CloudRedirect - compatibility audit", message);
 }
 
-static void StartCompatFeedFetch() {
-    if (!g_compatFeedEnabled || g_compatSha.empty()) return;
+struct CompatFeedFetchState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    CompatFeed::Result result;
+};
+
+// Starts a feed refresh. With waitMs > 0 the caller waits (bounded) for the
+// result so the init decision can use the fresh verdict. Result evaluation is
+// done by the caller before init only; a late fetch never promotes the runtime
+// from audit to full after cloud init was skipped.
+static std::shared_ptr<CompatFeedFetchState> StartCompatFeedFetch(int waitMs) {
+    if (!g_compatFeedEnabled || g_compatSha.empty()) return nullptr;
+    auto state = std::make_shared<CompatFeedFetchState>();
     const std::string sha = g_compatSha;
-    std::thread worker([sha]() {
+    std::thread worker([state, sha]() {
         const std::vector<std::string> urls =
             g_compatFeedUrls.empty() ? CompatFeed::DefaultUrls(sha) : g_compatFeedUrls;
-        const CompatFeed::Result result = CompatFeed::Fetch(sha, urls);
-        if (!result.present) {
+        CompatFeed::Result result = CompatFeed::Fetch(sha, urls);
+        if (result.present) {
+            if (!result.fromCache)
+                CompatFeed::SaveCache(g_steamPath, sha, result.body);
+        } else {
             LOG("[Compat] feed unavailable: %s", result.error.c_str());
-            return;
         }
-        if (!result.fromCache)
-            CompatFeed::SaveCache(g_steamPath, sha, result.body);
-        EvaluateCompat(true, result.status);
-        NotifyCompatOnce();
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->result = std::move(result);
+            state->done = true;
+        }
+        state->cv.notify_all();
     });
-    std::lock_guard<std::mutex> lock(g_bgThreadsMutex);
-    g_bgThreads.push_back(std::move(worker));
+    {
+        std::lock_guard<std::mutex> lock(g_bgThreadsMutex);
+        if (g_shuttingDown.load(std::memory_order_acquire))
+            worker.detach();
+        else
+            g_bgThreads.push_back(std::move(worker));
+    }
+    if (waitMs > 0) {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait_for(lock, std::chrono::milliseconds(waitMs),
+                           [&] { return state->done; });
+    }
+    return state;
 }
 
 // Manifest pinning (depot -> manifest override)
@@ -4603,8 +4632,36 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         if (g_compatFeedEnabled && !g_compatSha.empty())
             cached = CompatFeed::LoadCached(g_steamPath, g_compatSha);
         EvaluateCompat(cached.present, cached.status);
-        if (g_compatFeedEnabled)
-            StartCompatFeedFetch();
+        if (g_compatFeedEnabled && !g_compatSha.empty()) {
+            if (cached.present && cached.status == Compat::Status::Full) {
+                // Cached full verdict: start a refresh for the next boot only.
+                // It must not change the runtime state after init has begun.
+                StartCompatFeedFetch(0);
+            } else {
+                // No usable cached verdict yet (first launch after a Steam
+                // update). Wait briefly for the feed so the init decision sees
+                // the real verdict instead of starting audit and flipping to
+                // full one second too late with no hooks or local server.
+                constexpr int kFeedWaitMs = 2000;
+                auto state = StartCompatFeedFetch(kFeedWaitMs);
+                bool fetched = false;
+                CompatFeed::Result fresh;
+                if (state) {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (state->done && state->result.present) {
+                        fresh = state->result;
+                        fetched = true;
+                    }
+                }
+                if (fetched) {
+                    EvaluateCompat(true, fresh.status);
+                    NotifyCompatOnce();
+                } else {
+                    LOG("[Compat] feed not ready within %d ms; staying in audit for this session (publish the feed and restart Steam)",
+                        kFeedWaitMs);
+                }
+            }
+        }
     }
 
     if (!g_cloudRedirectEnabled.load()) {

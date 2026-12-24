@@ -78,6 +78,21 @@ static std::string HttpGet(const std::string& url) {
         return {};
     }
 
+    // Only HTTP 200 counts as content. Error pages (e.g. a 404 body reading
+    // "404: Not Found") must never be cached as a pattern TOML.
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(hRequest,
+                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode,
+                             &statusSize, WINHTTP_NO_HEADER_INDEX) ||
+        statusCode != 200) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return {};
+    }
+
     std::string body;
     const size_t bufSize = 8192;
     std::vector<char> buf(bufSize);
@@ -465,13 +480,31 @@ bool LoadDynamicPatterns(const std::string& steamRoot, const std::string& sha256
     localPath += sha256;
     localPath += ".toml";
 
+    // A cached TOML is only usable when it parses to at least one [[patterns]]
+    // entry. Anything else (an old/partial download, or a cached HTTP error
+    // body such as "404: Not Found") is ignored and refreshed from the mirrors.
+    auto ValidToml = [&](const std::string& raw) {
+        if (raw.empty()) return false;
+        if (raw.find("[[patterns]]") == std::string::npos) return false;
+        try {
+            return !ParseToml(raw).empty();
+        } catch (...) {
+            return false;
+        }
+    };
+
     std::string content;
     std::ifstream ifs(localPath);
     if (ifs) {
         content.assign((std::istreambuf_iterator<char>(ifs)), {});
+        if (!ValidToml(content)) {
+            LOG("[Compat] Ignoring invalid cached pattern TOML for SHA %s (%zu bytes)",
+                sha256.c_str(), content.size());
+            content.clear();
+        }
     }
 
-    // If not found locally, try remote mirrors.
+    // If not found locally (or the local cache is invalid), try remote mirrors.
     // Source: steam-monitor's 'pattern-cloud' branch, which holds ONLY
     // patterns/<sha>.toml (ExportFullPatterns output -- [[patterns]] entries
     // with the critical symbol names the resolver queries), published manually
@@ -487,16 +520,17 @@ bool LoadDynamicPatterns(const std::string& steamRoot, const std::string& sha256
         for (const auto& base : kPatternMirrors) {
             std::string url = base + sha256 + ".toml";
             std::string remote = HttpGet(url);
-            if (!remote.empty()) {
-                content = std::move(remote);
-                // cache locally for next run
-                std::error_code ec;
-                std::filesystem::create_directories(FileUtil::Utf8ToPath(localPath).parent_path(), ec);
-                if (!ec) FileUtil::AtomicWriteText(localPath, content);
-                LOG("[Compat] Downloaded pattern TOML from %s", url.c_str());
-                break;
+            if (!ValidToml(remote)) {
+                LOG("[Compat] Pattern mirror %s failed (missing or invalid TOML)", url.c_str());
+                continue;
             }
-            LOG("[Compat] Pattern mirror %s failed", url.c_str());
+            content = std::move(remote);
+            // Cache locally only after the TOML has been validated.
+            std::error_code ec;
+            std::filesystem::create_directories(FileUtil::Utf8ToPath(localPath).parent_path(), ec);
+            if (!ec) FileUtil::AtomicWriteText(localPath, content);
+            LOG("[Compat] Downloaded pattern TOML from %s", url.c_str());
+            break;
         }
     }
 
